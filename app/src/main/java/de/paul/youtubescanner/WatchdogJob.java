@@ -36,9 +36,10 @@ public class WatchdogJob extends JobService {
     public static void schedule(Context ctx) {
         JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         if (js == null) return;
-        if (js.getPendingJob(JOB_ID) != null) return;
+        JobInfo pending = js.getPendingJob(JOB_ID);
+        if (pending != null && pending.getIntervalMillis() == 30 * 60_000L) return;
         JobInfo job = new JobInfo.Builder(JOB_ID, new ComponentName(ctx, WatchdogJob.class))
-                .setPeriodic(60 * 60_000L, 15 * 60_000L)
+                .setPeriodic(30 * 60_000L, 10 * 60_000L)
                 .setPersisted(true)
                 .build();
         try {
@@ -53,6 +54,12 @@ public class WatchdogJob extends JobService {
             try {
                 UsageArchive.get(this).syncRecent();
                 ContentDb.get(this).purgeOld();
+                BlockEngine.get(this).cleanup();
+                Penalties.evaluateDue(this);
+                if (Store.get(this).arr(Store.PLACES).length() > 0) {
+                    Places.record(this, Places.current(this, 0));
+                }
+                if (Store.get(this).settings().getBoolean("scale_bg", false)) Ble.setBackgroundScale(this, true);
             } catch (Exception ignored) {
             }
         }).start();
@@ -104,7 +111,7 @@ public class WatchdogJob extends JobService {
         boolean enabled = isEnabledInSettings(ctx);
         Notification n = new Notification.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_recent_history)
-                .setContentTitle("YouTube Scanner läuft nicht")
+                .setContentTitle(BlockEngine.get(ctx).strictActive() ? "⚠️ Blocker läuft nicht (strikter Modus!)" : "Fokus Scanner läuft nicht")
                 .setContentText(enabled
                         ? "Tippen, um die Erkennung wieder zu starten."
                         : "Die Bedienungshilfe ist aus – tippen und wieder einschalten.")

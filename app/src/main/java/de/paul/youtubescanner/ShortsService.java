@@ -64,6 +64,7 @@ public class ShortsService extends AccessibilityService {
     private SharedPreferences prefs;
     private BroadcastReceiver screenOffReceiver;
     private ContentWatcher content;
+    private BlockerGuard guard;
     private final SimpleDateFormat diagFmt = new SimpleDateFormat("dd.MM. HH:mm:ss", Locale.GERMANY);
 
     @Override
@@ -72,6 +73,11 @@ public class ShortsService extends AccessibilityService {
         prefs = getSharedPreferences("pending", MODE_PRIVATE);
         recoverPendingSession();
         content = new ContentWatcher(this);
+        try {
+            guard = new BlockerGuard(this);
+            guard.start();
+        } catch (Exception ignored) {
+        }
         running = true;
         WatchdogJob.cancelWarning(this);
         WatchdogJob.schedule(this);
@@ -98,6 +104,11 @@ public class ShortsService extends AccessibilityService {
         long now = System.currentTimeMillis();
         int type = e.getEventType();
 
+        try {
+            if (guard != null) guard.onEvent(e, pkg);
+        } catch (Exception ignored) {
+            // Der Blocker darf die Erkennung nie stören.
+        }
         try {
             if (content != null) content.onEvent(e, pkg, this::getRootInActiveWindow);
         } catch (Exception ignored) {
@@ -141,6 +152,12 @@ public class ShortsService extends AccessibilityService {
             if (sessionStart == 0) startSession(now);
             lastSeen = now;
             trackVideoChange(root, now);
+            if (guard != null) {
+                try {
+                    guard.onShortsVisible();
+                } catch (Exception ignored) {
+                }
+            }
         } else if (sessionStart > 0) {
             endSession(now);
         }
@@ -381,6 +398,7 @@ public class ShortsService extends AccessibilityService {
         running = false;
         endSession(System.currentTimeMillis());
         if (content != null) content.commitAll(null);
+        if (guard != null) guard.stop();
         if (screenOffReceiver != null) {
             try {
                 unregisterReceiver(screenOffReceiver);

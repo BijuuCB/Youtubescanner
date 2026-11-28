@@ -42,6 +42,19 @@ public class MainActivity extends Activity {
 
     private LinearLayout content;
     private int dayOffset = 0; // 0 = heute, -1 = gestern …
+    private int tab = 0;       // 0 = Blocker, 1 = Protokoll
+    private final android.os.Handler ticker = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable autoRefresh = new Runnable() {
+        @Override
+        public void run() {
+            if (tab == 0 && !isFinishing()) {
+                int y = ((ScrollView) content.getParent()).getScrollY();
+                render();
+                content.post(() -> ((ScrollView) content.getParent()).setScrollY(y));
+            }
+            ticker.postDelayed(this, 30_000);
+        }
+    };
 
     private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm", Locale.GERMANY);
     private final SimpleDateFormat dayFmt = new SimpleDateFormat("EEEE, d. MMMM", Locale.GERMANY);
@@ -73,6 +86,9 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         render();
+        ticker.removeCallbacks(autoRefresh);
+        ticker.postDelayed(autoRefresh, 30_000);
+        BlockEngine.get(this).runBg(() -> Penalties.evaluateDue(this));
         // Zeitleiste der letzten Tage im Hintergrund sichern und Wächter planen.
         new Thread(() -> {
             try {
@@ -83,11 +99,59 @@ public class MainActivity extends Activity {
         WatchdogJob.schedule(this);
     }
 
+    @Override
+    protected void onPause() {
+        super.onPause();
+        ticker.removeCallbacks(autoRefresh);
+    }
+
     // ------------------------------------------------------------------ UI
 
     private void render() {
         content.removeAllViews();
+        renderTabs();
+        if (tab == 0) {
+            boolean usageOk = hasUsageAccess();
+            boolean a11yOk = isAccessibilityEnabled();
+            if (!usageOk || !a11yOk) renderSetup(usageOk, a11yOk);
+            BlockerTab.render(this, content, this::render);
+            return;
+        }
+        renderProtocol();
+    }
 
+    private void renderTabs() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#E9E5DC"));
+        bg.setCornerRadius(dp(22));
+        bar.setBackground(bg);
+        bar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        String[] names = {"🛡 Blocker", "📊 Protokoll"};
+        for (int i = 0; i < names.length; i++) {
+            final int idx = i;
+            TextView t = text(names[i], 15, i == tab ? Color.WHITE : TEXT, true);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, dp(9), 0, dp(9));
+            if (i == tab) {
+                GradientDrawable d = new GradientDrawable();
+                d.setColor(ACCENT);
+                d.setCornerRadius(dp(18));
+                t.setBackground(d);
+            }
+            t.setOnClickListener(v -> {
+                tab = idx;
+                render();
+                ((ScrollView) content.getParent()).scrollTo(0, 0);
+            });
+            bar.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        content.addView(bar);
+        space(12);
+    }
+
+    private void renderProtocol() {
         Calendar cal = Calendar.getInstance();
         cal.set(Calendar.HOUR_OF_DAY, 0);
         cal.set(Calendar.MINUTE, 0);
@@ -121,10 +185,8 @@ public class MainActivity extends Activity {
         }
         space(12);
 
-        boolean usageOk = hasUsageAccess();
-        boolean a11yOk = isAccessibilityEnabled();
-        if (!usageOk || !a11yOk) renderSetup(usageOk, a11yOk);
-        else renderStatus();
+        if (hasUsageAccess() && isAccessibilityEnabled()) renderStatus();
+        else renderSetup(hasUsageAccess(), isAccessibilityEnabled());
 
         List<UsageReader.AppSession> apps = UsageArchive.get(this).sessionsForDay(dayStart, dayEnd);
         List<ShortsDb.Session> shorts = ShortsDb.get(this).between(dayStart, dayEnd);
@@ -200,7 +262,8 @@ public class MainActivity extends Activity {
                 .append(dateFmt.format(from)).append(" bis ").append(dateFmt.format(to - 1)).append("\n\n")
                 .append("Aufbau: zuerst eine Übersicht pro Tag, danach für jeden Tag die Shorts, ")
                 .append("die App-Zeitleiste (ab 1 Minute) und alle mitgelesenen Inhalte ")
-                .append("(Fragen an Claude, Google-Suchen, besuchte Seiten, YouTube-Videos, Notion).\n\n");
+                .append("(Fragen an Claude, Google-Suchen, besuchte Seiten, YouTube-Videos, Notion) ")
+                .append("sowie die Blocker-Ereignisse (Sperren, Freischaltungen, Strafen, Absichten, Gewohnheiten, Fahrrad, Gewicht).\n\n");
 
         // Übersicht
         sb.append("== ÜBERSICHT ==\n");
@@ -280,6 +343,17 @@ public class MainActivity extends Activity {
                         .append(a.label).append(" (").append(dur(a.duration())).append(")\n");
             }
             if (n == 0) sb.append(apps.isEmpty() ? "keine Daten\n" : "nur kurze App-Besuche unter 1 Minute\n");
+
+            sb.append("\n-- Blocker --\n");
+            int bl = 0;
+            org.json.JSONArray blog = Store.get(this).arr(Store.LOG);
+            for (int k = blog.length() - 1; k >= 0; k--) {
+                org.json.JSONObject o = blog.optJSONObject(k);
+                if (o == null || o.optLong("ts") < ds || o.optLong("ts") >= de) continue;
+                bl++;
+                sb.append(timeFmt.format(o.optLong("ts"))).append("  ").append(o.optString("text")).append("\n");
+            }
+            if (bl == 0) sb.append("keine Ereignisse\n");
 
             sb.append("\n-- Inhalte --\n");
             List<ContentDb.Entry> entries = ContentDb.get(this).between(ds, de);
@@ -514,10 +588,10 @@ public class MainActivity extends Activity {
             card.addView(b);
         }
         if (!a11yOk) {
-            Button b = bigButton((usageOk ? "" : "2. ") + "Shorts-Erkennung einschalten");
+            Button b = bigButton((usageOk ? "" : "2. ") + "Blocker & Shorts-Erkennung einschalten");
             b.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
             card.addView(b);
-            card.addView(text("Unter „Heruntergeladene Apps“ → „YouTube Scanner“ einschalten. "
+            card.addView(text("Unter „Heruntergeladene Apps“ → „Fokus Scanner“ einschalten. "
                     + "Wenn Android die Option sperrt: App-Info → ⋮ oben rechts → „Eingeschränkte Einstellungen zulassen“.", 13, MUTED, false));
         }
         content.addView(card);
